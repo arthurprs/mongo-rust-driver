@@ -1,4 +1,4 @@
-use std::borrow::Borrow;
+use std::{borrow::Borrow, time::Duration};
 
 use macro_magic::export_tokens;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use crate::{
     bson_util::{extend_raw_document_buf, get_or_prepend_id_field, replacement_document_check},
     error::{Error, Result},
     options::{UpdateModifications, WriteConcern},
-    serde_util::serialize_bool_or_true,
+    serde_util::{self, serialize_bool_or_true},
     Collection,
     Namespace,
 };
@@ -47,6 +47,17 @@ pub struct BulkWriteOptions {
     /// "$$var").
     #[serde(rename = "let")]
     pub let_vars: Option<Document>,
+
+    /// The maximum time the server may spend executing each `bulkWrite` command, sent as
+    /// `maxTimeMS` in integer milliseconds. A bulk write split into several batches sends the
+    /// limit with every batch. Outside a transaction, a timeout can leave some writes applied.
+    #[serde(
+        default,
+        rename = "maxTimeMS",
+        serialize_with = "serde_util::serialize_duration_option_as_int_millis",
+        deserialize_with = "serde_util::deserialize_duration_option_from_u64_millis"
+    )]
+    pub max_time: Option<Duration>,
 
     /// The write concern to use for this operation.
     #[serde(skip_serializing)]
