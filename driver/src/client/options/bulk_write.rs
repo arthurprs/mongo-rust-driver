@@ -51,6 +51,7 @@ pub struct BulkWriteOptions {
     /// The maximum time the server may spend executing each `bulkWrite` command, sent as
     /// `maxTimeMS` in integer milliseconds. A bulk write split into several batches sends the
     /// limit with every batch. Outside a transaction, a timeout can leave some writes applied.
+    /// Durations under 1 ms truncate to `0`, which MongoDB treats as no time limit.
     #[serde(
         default,
         rename = "maxTimeMS",
