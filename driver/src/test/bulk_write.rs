@@ -2,8 +2,9 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::{
     bson::{doc, rawdoc, Bson, Document},
+    bson_compat::{deserialize_from_document, serialize_to_document},
     error::{bulk_write::PartialBulkWriteResult, BulkWriteError, ErrorKind},
-    options::{InsertOneModel, UpdateOneModel, WriteModel},
+    options::{BulkWriteOptions, InsertOneModel, UpdateOneModel, WriteModel},
     results::UpdateResult,
     test::{
         get_client_options,
@@ -655,4 +656,119 @@ async fn unsupported_server_client_error() {
         .await
         .unwrap_err();
     assert!(matches!(*error.kind, ErrorKind::IncompatibleServer { .. }));
+}
+
+#[test]
+fn bulk_write_max_time_options() {
+    for value in [
+        Bson::Int32(0),
+        Bson::Int32(1500),
+        Bson::Int64(i64::from(i32::MAX) + 1),
+    ] {
+        let options: BulkWriteOptions =
+            deserialize_from_document(doc! { "maxTimeMS": value.clone() }).unwrap();
+        let serialized = serialize_to_document(&options).unwrap();
+        assert_eq!(serialized.get("maxTimeMS"), Some(&value));
+    }
+    assert!(!serialize_to_document(&BulkWriteOptions::default())
+        .unwrap()
+        .contains_key("maxTimeMS"));
+    for value in [Bson::Int32(-1), Bson::String("1500".into())] {
+        assert!(
+            deserialize_from_document::<BulkWriteOptions>(doc! { "maxTimeMS": value }).is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn bulk_write_max_time() {
+    if server_version_lt(8, 0).await {
+        log_uncaptured("skipping bulk_write_max_time: bulkWrite requires 8.0+");
+        return;
+    }
+
+    let client = Client::for_test().monitor_events().await;
+    let namespace = Namespace::new("bulk_write_max_time", "bulk_write_max_time");
+    let model = || {
+        InsertOneModel::builder()
+            .namespace(namespace.clone())
+            .document(doc! { "x": 1 })
+            .build()
+    };
+
+    let unbounded = client.bulk_write(vec![model()]).await.unwrap();
+    assert_eq!(unbounded.inserted_count, 1);
+    let bounded = client
+        .bulk_write(vec![model()])
+        .max_time(Duration::from_millis(1500))
+        .await
+        .unwrap();
+    assert_eq!(bounded.inserted_count, 1);
+    let shared = client
+        .bulk_write_shared(vec![Arc::new(WriteModel::InsertOne(model()))])
+        .max_time(Duration::from_millis(1500))
+        .await
+        .unwrap();
+    assert_eq!(shared.inserted_count, 1);
+    client
+        .bulk_write(vec![model()])
+        .max_time(Duration::MAX)
+        .await
+        .expect_err("out-of-range maxTimeMS fails before sending a command");
+
+    let events = client.events.get_command_started_events(&["bulkWrite"]);
+    assert_eq!(events.len(), 3);
+    for (event, expected) in events.iter().zip([None, Some(1500), Some(1500)]) {
+        assert_eq!(event.command.get_i32("maxTimeMS").ok(), expected);
+        let op = event.command.get_array("ops").unwrap()[0]
+            .as_document()
+            .unwrap();
+        assert!(!op.contains_key("maxTimeMS"));
+    }
+    client.database("bulk_write_max_time").drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn bulk_write_max_time_expires_on_server() {
+    if server_version_lt(8, 0).await || topology_is_standalone().await {
+        log_uncaptured(
+            "skipping bulk_write_max_time_expires_on_server: requires 8.0+ and transactions",
+        );
+        return;
+    }
+
+    let client = Client::for_test().await;
+    let namespace = Namespace::new("bulk_write_max_time_expires", "expires");
+    let coll = client
+        .database(&namespace.db)
+        .collection::<Document>(&namespace.coll);
+    coll.drop().await.unwrap();
+    coll.insert_one(doc! { "_id": 1, "x": 0 }).await.unwrap();
+
+    let mut blocker = client.start_session().await.unwrap();
+    blocker.start_transaction().await.unwrap();
+    coll.update_one(doc! { "_id": 1 }, doc! { "$set": { "held": true } })
+        .session(&mut blocker)
+        .await
+        .unwrap();
+
+    let blocked = UpdateOneModel::builder()
+        .namespace(namespace.clone())
+        .filter(doc! { "_id": 1 })
+        .update(doc! { "$set": { "x": 1 } })
+        .build();
+    let error = client
+        .bulk_write(vec![blocked])
+        .max_time(Duration::from_millis(500))
+        .await
+        .expect_err("a write blocked past maxTimeMS is stopped by the server");
+    assert!(
+        format!("{error:?}").contains("MaxTimeMSExpired"),
+        "unexpected error: {error:?}"
+    );
+
+    blocker.abort_transaction().await.unwrap();
+    let row = coll.find_one(doc! { "_id": 1 }).await.unwrap().unwrap();
+    assert_eq!(row.get_i32("x").unwrap(), 0);
+    coll.drop().await.unwrap();
 }

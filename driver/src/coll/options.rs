@@ -352,6 +352,7 @@ pub struct DeleteOptions {
 
     /// The maximum time the server may spend executing the delete, sent as `maxTimeMS` in
     /// integer milliseconds. Outside a transaction, a timeout can leave some documents deleted.
+    /// Durations under 1 ms truncate to `0`, which MongoDB treats as no time limit.
     #[serde(
         default,
         rename = "maxTimeMS",
