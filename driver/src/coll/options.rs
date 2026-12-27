@@ -249,6 +249,16 @@ pub struct UpdateOptions {
     /// The write concern for the operation.
     pub write_concern: Option<WriteConcern>,
 
+    /// The maximum time the server may spend executing the update, sent as `maxTimeMS` in
+    /// integer milliseconds. Outside a transaction, a timeout can leave some documents updated.
+    /// Durations under 1 ms truncate to `0`, which MongoDB treats as no time limit.
+    #[serde(
+        default,
+        rename = "maxTimeMS",
+        deserialize_with = "serde_util::deserialize_duration_option_from_u64_millis"
+    )]
+    pub max_time: Option<Duration>,
+
     /// Map of parameter names and values. Values must be constant or closed
     /// expressions that do not reference document fields. Parameters can then be
     /// accessed as variables in an aggregate expression context (e.g. "$$var").
