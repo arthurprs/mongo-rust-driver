@@ -285,6 +285,7 @@ impl UpdateOptions {
             upsert: options.upsert,
             hint: options.hint,
             write_concern: options.write_concern,
+            max_time: options.max_time,
             collation: options.collation,
             let_vars: options.let_vars,
             comment: options.comment,
@@ -324,6 +325,16 @@ pub struct ReplaceOptions {
     /// The write concern for the operation.
     #[serde(skip_serializing)]
     pub write_concern: Option<WriteConcern>,
+
+    /// The maximum time the server may spend executing the replace, sent as `maxTimeMS` in
+    /// integer milliseconds. Durations under 1 ms truncate to `0`, which MongoDB treats as no
+    /// time limit.
+    #[serde(
+        default,
+        rename = "maxTimeMS",
+        deserialize_with = "serde_util::deserialize_duration_option_from_u64_millis"
+    )]
+    pub max_time: Option<Duration>,
 
     /// Map of parameter names and values. Values must be constant or closed
     /// expressions that do not reference document fields. Parameters can then be
