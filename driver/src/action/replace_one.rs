@@ -1,4 +1,4 @@
-use std::borrow::Borrow;
+use std::{borrow::Borrow, time::Duration};
 
 use crate::bson::{Bson, Document, RawDocumentBuf};
 use serde::Serialize;

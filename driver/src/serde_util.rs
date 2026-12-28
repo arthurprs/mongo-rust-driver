@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
-    bson::{doc, Bson, Document, RawDocumentBuf},
+    bson::{doc, Bson, Document, RawBson, RawDocumentBuf},
     bson_util::get_u64,
     error::{Error, Result},
     serde_util,
@@ -68,6 +68,19 @@ pub(crate) fn serialize_duration_option_as_int_millis<S: Serializer>(
         Some(duration) => serializer.serialize_i32(duration.as_millis() as i32),
         None => serializer.serialize_none(),
     }
+}
+
+pub(crate) fn serialize_duration_as_raw_bson_millis(duration: Duration) -> Result<RawBson> {
+    struct DurationMillis(Duration);
+
+    impl Serialize for DurationMillis {
+        fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            serialize_duration_option_as_int_millis(&Some(self.0), serializer)
+        }
+    }
+
+    let bson = crate::bson_compat::serialize_to_bson(&DurationMillis(duration))?;
+    Ok(RawBson::try_from(bson)?)
 }
 
 pub(crate) fn deserialize_duration_option_from_u64_millis<'de, D>(
