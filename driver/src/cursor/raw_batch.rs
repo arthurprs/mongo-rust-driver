@@ -362,11 +362,15 @@ impl Drop for RawBatchCursor {
         if self.is_exhausted() || self.state.pinned_connection.is_invalid() {
             return;
         }
+        let drop_address = self
+            .drop_address
+            .take()
+            .unwrap_or_else(|| self.state.info.address.clone());
         self.drop_token.spawn(kill_cursor(
             self.client.collection(&self.state.info.ns),
             self.state.info.id,
             self.state.pinned_connection.handle().map(|h| h.replicate()),
-            self.drop_address.take(),
+            drop_address,
             #[cfg(feature = "opentelemetry")]
             self.disable_drop_op_span
                 .then(crate::otel::OpSpan::disabled),
@@ -475,11 +479,15 @@ impl Drop for SessionRawBatchCursor {
         if self.is_exhausted() || self.state.pinned_connection.is_invalid() {
             return;
         }
+        let drop_address = self
+            .drop_address
+            .take()
+            .unwrap_or_else(|| self.state.info.address.clone());
         self.drop_token.spawn(kill_cursor(
             self.client.collection(&self.state.info.ns),
             self.state.info.id,
             self.state.pinned_connection.handle().map(|h| h.replicate()),
-            self.drop_address.take(),
+            drop_address,
             #[cfg(feature = "opentelemetry")]
             self.disable_drop_op_span
                 .then(crate::otel::OpSpan::disabled),
@@ -582,8 +590,27 @@ impl<'s, S: ClientSessionHandle<'s>> GetMoreRawProvider<'s, S> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        net::SocketAddr,
+        sync::{
+            atomic::{AtomicI64, AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::mpsc,
+    };
+
     use super::*;
-    use crate::bson::{doc, Document};
+    use crate::{
+        bson::{doc, oid::ObjectId, Document},
+        options::{ClientOptions, ReadPreference, SelectionCriteria},
+    };
 
     #[test]
     fn raw_batch_into_docs_works() {
@@ -598,13 +625,525 @@ mod tests {
                 ]
             }
         };
-        let mut bytes = Vec::new();
-        reply_doc.to_writer(&mut bytes).unwrap();
-        let raw = RawDocumentBuf::from_bytes(bytes).unwrap();
+        let raw = crate::bson_compat::serialize_to_raw_document_buf(&reply_doc).unwrap();
 
         let batch = RawBatch::new(raw);
         let docs: Vec<_> = batch.doc_slices().unwrap().into_iter().collect();
         assert_eq!(docs.len(), 2);
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedCommand {
+        server: ServerAddress,
+        conn_id: usize,
+        cursor_ids: Vec<i64>,
+    }
+
+    struct MockMongoServer {
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockMongoServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl MockMongoServer {
+        async fn bind() -> (TcpListener, SocketAddr, ServerAddress) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let socket_addr = listener.local_addr().unwrap();
+            let address = ServerAddress::Tcp {
+                host: socket_addr.ip().to_string(),
+                port: Some(socket_addr.port()),
+            };
+            (listener, socket_addr, address)
+        }
+
+        fn start(
+            listener: TcpListener,
+            address: ServerAddress,
+            hello_reply: Document,
+            next_cursor_id: Arc<AtomicI64>,
+            find_tx: mpsc::UnboundedSender<RecordedCommand>,
+            kill_tx: mpsc::UnboundedSender<RecordedCommand>,
+        ) -> Self {
+            let server_addr = address.clone();
+            let next_conn_id = Arc::new(AtomicUsize::new(1));
+            let task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+                    let hello_reply = hello_reply.clone();
+                    let next_cursor_id = Arc::clone(&next_cursor_id);
+                    let find_tx = find_tx.clone();
+                    let kill_tx = kill_tx.clone();
+                    let server_addr = server_addr.clone();
+                    tokio::spawn(async move {
+                        let mut reply_req_id: i32 = 1;
+                        loop {
+                            let mut header = [0u8; 16];
+                            if stream.read_exact(&mut header).await.is_err() {
+                                break;
+                            }
+                            let Ok(msg_len) = usize::try_from(i32::from_le_bytes(
+                                header[0..4].try_into().unwrap(),
+                            )) else {
+                                break;
+                            };
+                            let req_id = i32::from_le_bytes(header[4..8].try_into().unwrap());
+                            let op_code = i32::from_le_bytes(header[12..16].try_into().unwrap());
+                            if msg_len < 16 || op_code != 2013 {
+                                break;
+                            }
+                            let mut body = vec![0u8; msg_len - 16];
+                            if stream.read_exact(&mut body).await.is_err() {
+                                break;
+                            }
+                            // OP_MSG: 4-byte flags + 1-byte section kind (0) + BSON document.
+                            if body.len() < 9 || body[4] != 0 {
+                                break;
+                            }
+                            let Ok(doc_len) =
+                                usize::try_from(i32::from_le_bytes(body[5..9].try_into().unwrap()))
+                            else {
+                                break;
+                            };
+                            let cmd_doc =
+                                match RawDocumentBuf::from_bytes(body[5..5 + doc_len].to_vec()) {
+                                    Ok(d) => d,
+                                    Err(_) => break,
+                                };
+                            let cmd_name = cmd_doc
+                                .into_iter()
+                                .next()
+                                .and_then(|r| r.ok())
+                                .map(|(k, _)| crate::bson_compat::cstr_to_str(k).to_string())
+                                .unwrap_or_default();
+
+                            let reply_doc = match cmd_name.as_str() {
+                                "hello" | "isMaster" | "ismaster" => hello_reply.clone(),
+                                "find" => {
+                                    let cursor_id = next_cursor_id.fetch_add(1, Ordering::Relaxed);
+                                    let _ = find_tx.send(RecordedCommand {
+                                        server: server_addr.clone(),
+                                        conn_id,
+                                        cursor_ids: vec![cursor_id],
+                                    });
+                                    doc! {
+                                        "ok": 1,
+                                        "cursor": {
+                                            "id": cursor_id,
+                                            "ns": "test.coll",
+                                            "firstBatch": [{ "_id": 1 }],
+                                        }
+                                    }
+                                }
+                                "killCursors" => {
+                                    let mut ids = Vec::new();
+                                    if let Ok(arr) = cmd_doc.get_array("cursors") {
+                                        for item in arr.into_iter().flatten() {
+                                            if let Some(id) = item.as_i64() {
+                                                ids.push(id);
+                                            }
+                                        }
+                                    }
+                                    let _ = kill_tx.send(RecordedCommand {
+                                        server: server_addr.clone(),
+                                        conn_id,
+                                        cursor_ids: ids.clone(),
+                                    });
+                                    doc! {
+                                        "ok": 1,
+                                        "cursorsKilled": ids,
+                                        "cursorsNotFound": [],
+                                        "cursorsAlive": [],
+                                        "cursorsUnknown": [],
+                                    }
+                                }
+                                _ => doc! { "ok": 1 },
+                            };
+
+                            let raw_reply =
+                                crate::bson_compat::serialize_to_raw_document_buf(&reply_doc)
+                                    .unwrap();
+                            let reply_bytes = raw_reply.as_bytes();
+                            let total_len_usize = 16 + 4 + 1 + reply_bytes.len();
+                            let total_len = i32::try_from(total_len_usize).unwrap();
+                            let mut out = Vec::with_capacity(total_len_usize);
+                            out.extend_from_slice(&total_len.to_le_bytes());
+                            out.extend_from_slice(&reply_req_id.to_le_bytes());
+                            out.extend_from_slice(&req_id.to_le_bytes());
+                            out.extend_from_slice(&2013_i32.to_le_bytes());
+                            out.extend_from_slice(&0_u32.to_le_bytes());
+                            out.push(0_u8);
+                            out.extend_from_slice(reply_bytes);
+                            reply_req_id = reply_req_id.wrapping_add(1);
+                            if stream.write_all(&out).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            Self { task }
+        }
+    }
+
+    fn base_hello_doc() -> Document {
+        doc! {
+            "ok": 1,
+            "helloOk": true,
+            "minWireVersion": 0,
+            "maxWireVersion": 21,
+            "maxBsonObjectSize": 16_777_216_i32,
+            "maxMessageSizeBytes": 48_000_000_i32,
+            "maxWriteBatchSize": 100_000_i32,
+            "logicalSessionTimeoutMinutes": 30_i32,
+        }
+    }
+
+    fn mongos_hello_doc() -> Document {
+        let mut d = base_hello_doc();
+        d.insert("isWritablePrimary", true);
+        d.insert("msg", "isdbgrid");
+        d
+    }
+
+    async fn recv_recorded(rx: &mut mpsc::UnboundedReceiver<RecordedCommand>) -> RecordedCommand {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for mock server command")
+            .expect("mock server command channel closed")
+    }
+
+    /// Regression test: in a replica set, dropping a cursor opened on a secondary must send
+    /// `killCursors` to that secondary rather than falling back to primary selection.
+    #[tokio::test]
+    async fn kill_cursors_targets_originating_secondary_in_replica_set() {
+        let (p_listener, p_sock, p_addr) = MockMongoServer::bind().await;
+        let (s_listener, s_sock, s_addr) = MockMongoServer::bind().await;
+
+        let hosts = vec![p_sock.to_string(), s_sock.to_string()];
+
+        let mut primary_hello = base_hello_doc();
+        primary_hello.insert("isWritablePrimary", true);
+        primary_hello.insert("setName", "rs0");
+        primary_hello.insert("hosts", hosts.clone());
+        primary_hello.insert("me", p_sock.to_string());
+
+        let mut secondary_hello = base_hello_doc();
+        secondary_hello.insert("isWritablePrimary", false);
+        secondary_hello.insert("secondary", true);
+        secondary_hello.insert("setName", "rs0");
+        secondary_hello.insert("hosts", hosts);
+        secondary_hello.insert("me", s_sock.to_string());
+
+        let next_cursor_id = Arc::new(AtomicI64::new(100));
+        let (find_tx, mut find_rx) = mpsc::unbounded_channel();
+        let (kill_tx, mut kill_rx) = mpsc::unbounded_channel();
+
+        let _primary = MockMongoServer::start(
+            p_listener,
+            p_addr.clone(),
+            primary_hello,
+            Arc::clone(&next_cursor_id),
+            find_tx.clone(),
+            kill_tx.clone(),
+        );
+        let _secondary = MockMongoServer::start(
+            s_listener,
+            s_addr.clone(),
+            secondary_hello,
+            Arc::clone(&next_cursor_id),
+            find_tx,
+            kill_tx,
+        );
+
+        let uri = format!("mongodb://{p_sock},{s_sock}/?replicaSet=rs0");
+        let mut opts = ClientOptions::parse(&uri).await.unwrap();
+        opts.server_selection_timeout = Some(Duration::from_secs(5));
+        let client = Client::with_options(opts).unwrap();
+        let coll = client.database("test").collection::<Document>("coll");
+        let secondary_pref =
+            SelectionCriteria::ReadPreference(ReadPreference::Secondary { options: None });
+
+        // 1. RawBatchCursor
+        {
+            let cursor = coll
+                .find(doc! {})
+                .selection_criteria(secondary_pref.clone())
+                .batch()
+                .await
+                .unwrap();
+            let find_ev = recv_recorded(&mut find_rx).await;
+            assert_eq!(find_ev.server, s_addr);
+            drop(cursor);
+            let kill_ev = recv_recorded(&mut kill_rx).await;
+            assert_eq!(
+                kill_ev.server, s_addr,
+                "RawBatchCursor killCursors must target originating secondary, not primary"
+            );
+            assert_eq!(kill_ev.cursor_ids, find_ev.cursor_ids);
+        }
+
+        // 2. SessionRawBatchCursor
+        {
+            let mut session = client.start_session().await.unwrap();
+            let cursor = coll
+                .find(doc! {})
+                .selection_criteria(secondary_pref.clone())
+                .session(&mut session)
+                .batch()
+                .await
+                .unwrap();
+            let find_ev = recv_recorded(&mut find_rx).await;
+            assert_eq!(find_ev.server, s_addr);
+            drop(cursor);
+            let kill_ev = recv_recorded(&mut kill_rx).await;
+            assert_eq!(
+                kill_ev.server, s_addr,
+                "SessionRawBatchCursor killCursors must target originating secondary, not primary"
+            );
+            assert_eq!(kill_ev.cursor_ids, find_ev.cursor_ids);
+        }
+
+        // 3. Cursor<Document>
+        {
+            let cursor = coll
+                .find(doc! {})
+                .selection_criteria(secondary_pref.clone())
+                .await
+                .unwrap();
+            let find_ev = recv_recorded(&mut find_rx).await;
+            assert_eq!(find_ev.server, s_addr);
+            drop(cursor);
+            let kill_ev = recv_recorded(&mut kill_rx).await;
+            assert_eq!(
+                kill_ev.server, s_addr,
+                "Cursor killCursors must target originating secondary, not primary"
+            );
+            assert_eq!(kill_ev.cursor_ids, find_ev.cursor_ids);
+        }
+
+        // 4. SessionCursor<Document>
+        {
+            let mut session = client.start_session().await.unwrap();
+            let cursor = coll
+                .find(doc! {})
+                .selection_criteria(secondary_pref)
+                .session(&mut session)
+                .await
+                .unwrap();
+            let find_ev = recv_recorded(&mut find_rx).await;
+            assert_eq!(find_ev.server, s_addr);
+            drop(cursor);
+            let kill_ev = recv_recorded(&mut kill_rx).await;
+            assert_eq!(
+                kill_ev.server, s_addr,
+                "SessionCursor killCursors must target originating secondary, not primary"
+            );
+            assert_eq!(kill_ev.cursor_ids, find_ev.cursor_ids);
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+            .await
+            .expect("client.shutdown() timed out");
+    }
+
+    /// Regression test: in a multi-mongos sharded topology, every dropped cursor must send
+    /// `killCursors` to the exact mongos that created it (preventing orphaned cursors).
+    #[tokio::test]
+    async fn kill_cursors_targets_originating_mongos_in_sharded_cluster() {
+        let (m0_listener, m0_sock, m0_addr) = MockMongoServer::bind().await;
+        let (m1_listener, m1_sock, m1_addr) = MockMongoServer::bind().await;
+
+        let next_cursor_id = Arc::new(AtomicI64::new(1000));
+        let (find_tx, mut find_rx) = mpsc::unbounded_channel();
+        let (kill_tx, mut kill_rx) = mpsc::unbounded_channel();
+
+        let _m0 = MockMongoServer::start(
+            m0_listener,
+            m0_addr.clone(),
+            mongos_hello_doc(),
+            Arc::clone(&next_cursor_id),
+            find_tx.clone(),
+            kill_tx.clone(),
+        );
+        let _m1 = MockMongoServer::start(
+            m1_listener,
+            m1_addr.clone(),
+            mongos_hello_doc(),
+            Arc::clone(&next_cursor_id),
+            find_tx,
+            kill_tx,
+        );
+
+        let uri = format!("mongodb://{m0_sock},{m1_sock}/");
+        let mut opts = ClientOptions::parse(&uri).await.unwrap();
+        opts.server_selection_timeout = Some(Duration::from_secs(5));
+        let client = Client::with_options(opts).unwrap();
+        let coll = client.database("test").collection::<Document>("coll");
+
+        let mut expected_owner: HashMap<i64, ServerAddress> = HashMap::new();
+
+        // 10 RawBatchCursor drops + 10 SessionRawBatchCursor drops across the 2 mongos servers.
+        // Scope `session` so it drops before `client.shutdown()` waits on async drop tokens.
+        {
+            let mut session = client.start_session().await.unwrap();
+            for i in 0..20 {
+                if i % 2 == 0 {
+                    let cursor = coll.find(doc! {}).batch().await.unwrap();
+                    let find_ev = recv_recorded(&mut find_rx).await;
+                    expected_owner.insert(find_ev.cursor_ids[0], find_ev.server.clone());
+                    drop(cursor);
+                } else {
+                    let cursor = coll
+                        .find(doc! {})
+                        .session(&mut session)
+                        .batch()
+                        .await
+                        .unwrap();
+                    let find_ev = recv_recorded(&mut find_rx).await;
+                    expected_owner.insert(find_ev.cursor_ids[0], find_ev.server.clone());
+                    drop(cursor);
+                }
+                let kill_ev = recv_recorded(&mut kill_rx).await;
+                let cursor_id = kill_ev.cursor_ids[0];
+                let owner = expected_owner.get(&cursor_id).unwrap();
+                assert_eq!(
+                    &kill_ev.server, owner,
+                    "cursor {cursor_id} was opened on {owner} but killCursors was sent to {}",
+                    kill_ev.server
+                );
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+            .await
+            .expect("client.shutdown() timed out");
+    }
+
+    /// Verifies that an explicit `set_drop_address` override (used by ChangeStream resume)
+    /// takes precedence over the cursor's originating address.
+    #[tokio::test]
+    async fn kill_cursors_honors_explicit_set_drop_address_override() {
+        let (m0_listener, m0_sock, m0_addr) = MockMongoServer::bind().await;
+        let (m1_listener, m1_sock, m1_addr) = MockMongoServer::bind().await;
+
+        let next_cursor_id = Arc::new(AtomicI64::new(2000));
+        let (find_tx, mut find_rx) = mpsc::unbounded_channel();
+        let (kill_tx, mut kill_rx) = mpsc::unbounded_channel();
+
+        let _m0 = MockMongoServer::start(
+            m0_listener,
+            m0_addr.clone(),
+            mongos_hello_doc(),
+            Arc::clone(&next_cursor_id),
+            find_tx.clone(),
+            kill_tx.clone(),
+        );
+        let _m1 = MockMongoServer::start(
+            m1_listener,
+            m1_addr.clone(),
+            mongos_hello_doc(),
+            Arc::clone(&next_cursor_id),
+            find_tx,
+            kill_tx,
+        );
+
+        let uri = format!("mongodb://{m0_sock},{m1_sock}/");
+        let mut opts = ClientOptions::parse(&uri).await.unwrap();
+        opts.server_selection_timeout = Some(Duration::from_secs(5));
+        let client = Client::with_options(opts).unwrap();
+        let coll = client.database("test").collection::<Document>("coll");
+
+        // RawBatchCursor override
+        {
+            let mut cursor = coll.find(doc! {}).batch().await.unwrap();
+            let find_ev = recv_recorded(&mut find_rx).await;
+            let override_addr = if find_ev.server == m0_addr {
+                m1_addr.clone()
+            } else {
+                m0_addr.clone()
+            };
+            cursor.set_drop_address(override_addr.clone());
+            drop(cursor);
+            let kill_ev = recv_recorded(&mut kill_rx).await;
+            assert_eq!(kill_ev.server, override_addr);
+            assert_eq!(kill_ev.cursor_ids, find_ev.cursor_ids);
+        }
+
+        // SessionRawBatchCursor override
+        {
+            let mut session = client.start_session().await.unwrap();
+            let mut cursor = coll
+                .find(doc! {})
+                .session(&mut session)
+                .batch()
+                .await
+                .unwrap();
+            let find_ev = recv_recorded(&mut find_rx).await;
+            let override_addr = if find_ev.server == m0_addr {
+                m1_addr.clone()
+            } else {
+                m0_addr.clone()
+            };
+            cursor.set_drop_address(override_addr.clone());
+            drop(cursor);
+            let kill_ev = recv_recorded(&mut kill_rx).await;
+            assert_eq!(kill_ev.server, override_addr);
+            assert_eq!(kill_ev.cursor_ids, find_ev.cursor_ids);
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+            .await
+            .expect("client.shutdown() timed out");
+    }
+
+    /// Verifies that in a load-balanced topology, dropping a cursor still executes `killCursors`
+    /// over its pinned connection without error.
+    #[tokio::test]
+    async fn kill_cursors_preserves_pinned_connection_in_load_balanced_topology() {
+        let (lb_listener, lb_sock, lb_addr) = MockMongoServer::bind().await;
+
+        let mut lb_hello = mongos_hello_doc();
+        lb_hello.insert("serviceId", ObjectId::new());
+
+        let next_cursor_id = Arc::new(AtomicI64::new(3000));
+        let (find_tx, mut find_rx) = mpsc::unbounded_channel();
+        let (kill_tx, mut kill_rx) = mpsc::unbounded_channel();
+
+        let _lb = MockMongoServer::start(
+            lb_listener,
+            lb_addr.clone(),
+            lb_hello,
+            Arc::clone(&next_cursor_id),
+            find_tx,
+            kill_tx,
+        );
+
+        let uri = format!("mongodb://{lb_sock}/?loadBalanced=true");
+        let mut opts = ClientOptions::parse(&uri).await.unwrap();
+        opts.server_selection_timeout = Some(Duration::from_secs(5));
+        let client = Client::with_options(opts).unwrap();
+        let coll = client.database("test").collection::<Document>("coll");
+
+        let cursor = coll.find(doc! {}).batch().await.unwrap();
+        let find_ev = recv_recorded(&mut find_rx).await;
+        assert_eq!(find_ev.server, lb_addr);
+        drop(cursor);
+
+        let kill_ev = recv_recorded(&mut kill_rx).await;
+        assert_eq!(kill_ev.server, lb_addr);
+        assert_eq!(
+            kill_ev.conn_id, find_ev.conn_id,
+            "loadBalanced cursor killCursors must reuse the pinned connection"
+        );
+        assert_eq!(kill_ev.cursor_ids, find_ev.cursor_ids);
+
+        tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+            .await
+            .expect("client.shutdown() timed out");
     }
 }
 

@@ -139,7 +139,7 @@ pub(super) async fn kill_cursor(
     coll: Collection<Document>,
     cursor_id: i64,
     pinned_handle: Option<PinnedConnectionHandle>,
-    drop_address: Option<ServerAddress>,
+    drop_address: ServerAddress,
     #[cfg(feature = "opentelemetry")] span: Option<crate::otel::OpSpan>,
     #[cfg(test)] kill_watcher: Option<oneshot::Sender<()>>,
 ) {

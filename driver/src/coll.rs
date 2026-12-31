@@ -197,7 +197,7 @@ where
         &self,
         cursor_id: i64,
         pinned_handle: Option<PinnedConnectionHandle>,
-        drop_address: Option<ServerAddress>,
+        drop_address: ServerAddress,
         #[cfg(feature = "opentelemetry")] span: Option<crate::otel::OpSpan>,
     ) -> Result<()> {
         let ns = self.namespace();
@@ -208,7 +208,7 @@ where
                 "killCursors": ns.coll.as_str(),
                 "cursors": [cursor_id]
             },
-            drop_address.map(SelectionCriteria::from_address),
+            Some(SelectionCriteria::from_address(drop_address)),
             pinned_handle.as_ref(),
         );
         let mut context = ExecutionContext::explicit(None);
